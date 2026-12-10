@@ -216,7 +216,36 @@ def _final_methodology_prose(value):
     value = _final_dedent(value).strip("\n")
     # Markdown interprets four spaces as a code block. These sections contain
     # prose, so remove source-code indentation, even if the opening line had none.
-    return "\n".join(line.lstrip(" \t").rstrip() for line in value.splitlines()).strip()
+    lines = [line.lstrip(" \t").rstrip() for line in value.splitlines()]
+    # The original long prose was hard-wrapped, sometimes with a blank line
+    # between every fragment. Rejoin incomplete sentences, preserving headings,
+    # bullets, and genuine paragraph boundaries.
+    result = []
+    pending = ""
+    for line in lines:
+        if not line:
+            if pending and pending.endswith((".", "?", "!", ":")):
+                result.extend((pending, ""))
+                pending = ""
+            elif not pending and result and result[-1] != "":
+                result.append("")
+            continue
+        structural = bool(re.match(r"(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|\||>\s|`{3,}|~{3,}|\*\*.+\*\*\s*$)", line))
+        if structural:
+            if pending:
+                result.append(pending)
+                pending = ""
+            result.append(line)
+            if not line.startswith(("- ", "* ", "+ ", "|")):
+                result.append("")
+        else:
+            if pending and pending.endswith((".", "?", "!", ":")):
+                result.extend((pending, ""))
+                pending = ""
+            pending = (pending + " " + line).strip()
+    if pending:
+        result.append(pending)
+    return "\n".join(result).strip()
 
 
 @_final_contextmanager
@@ -248,16 +277,78 @@ def _final_note_renderer(fn, name):
             return fn(*a, **k)
     return call
 
+def _final_quality_summary(value):
+    """Recognize only the internal validation record shown in methodology."""
+    if isinstance(value, str):
+        try:
+            import json as _quality_json
+            value = _quality_json.loads(value)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(value, dict):
+        return None
+    required = {"silver_run", "market_intervals", "household_profiles",
+                "fully_observed_profiles", "approved_manifest"}
+    if not required <= value.keys():
+        return None
+    # The run identifier and temporary filesystem path are internal diagnostics,
+    # not research findings. Keep the substantive data-quality information.
+    def number(key):
+        return f"{int(value[key]):,}"
+    try:
+        return ("#### Data quality and validation\n\n"
+                f"The validated dataset contains **{number('market_intervals')}** half-hourly market intervals "
+                f"and **{number('household_profiles')}** household consumption profiles, "
+                f"of which **{number('fully_observed_profiles')}** are fully observed. "
+                "The analysis uses the approved Silver data manifest.")
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _final_metadata_display(receiver, name):
+    """Intercept the specific research record, not general JSON or tables."""
+    fn = getattr(receiver, name)
+    def call(*args, **kwargs):
+        if name == "write" and args:
+            if any(_final_quality_summary(v) is not None for v in args):
+                result = receiver
+                for v in args:
+                    summary = _final_quality_summary(v)
+                    result = receiver.markdown(summary) if summary is not None else fn(v, **kwargs)
+                return result
+        value = args[0] if args else next((kwargs[k] for k in ("body", "obj", "data") if k in kwargs), None)
+        summary = _final_quality_summary(value)
+        if summary is not None:
+            return receiver.markdown(summary)
+        return fn(*args, **kwargs)
+    return call
+
+
 def renderer(fn, name):
     original = _final_original_renderer(fn, name)
     target = getattr(fn, "__self__", None)
     if not isinstance(target, DeltaGenerator) or name not in (
-        "markdown", "caption", "write", "text", "html", "code"
+        "markdown", "caption", "write", "text", "html", "code", "json"
     ):
         return original
 
     def call(*args, **kwargs):
         a, k = list(args), dict(kwargs)
+        if name in ("json", "write", "markdown", "text", "code"):
+            if name == "write" and a and any(_final_quality_summary(v) is not None for v in a):
+                for v in a:
+                    summary = _final_quality_summary(v)
+                    if summary is not None:
+                        target.markdown(summary)
+                    else:
+                        original(v, **k)
+                return target
+            record = a[0] if a else next((k[x] for x in ("body", "obj", "data", "text") if x in k), None)
+            summary = _final_quality_summary(record)
+            if summary is not None:
+                return target.markdown(summary)
+            if name == "json":
+                return original(*a, **k)
         # Bypass the old text reflow only for research/methodology prose.
         # This leaves real code, CSS/JS, charts and unrelated display calls alone.
         value = a[0] if a else next((k[x] for x in ("body", "text") if x in k), None)
@@ -583,6 +674,33 @@ def _final_methodology_source(source):
     return raw.decode("utf-8")
 
 
+def _final_quality_source(source):
+    tree = ast.parse(source)
+    raw = source.encode("utf-8")
+    offsets = [0]
+    for line in raw.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    edits = []
+    render_module = Path(RENDER).stem
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        fn = node.func
+        if fn.attr not in ("json", "write"):
+            continue
+        # st.json/st.write are presentation calls, not JSON file parsing.
+        if not isinstance(fn.value, ast.Name) or fn.value.id not in ("st", "streamlit"):
+            continue
+        start = offsets[fn.lineno - 1] + fn.col_offset
+        end = offsets[fn.end_lineno - 1] + fn.end_col_offset
+        replacement = (f"__import__({render_module!r})._final_metadata_display("
+                       f"{fn.value.id}, {fn.attr!r})")
+        edits.append((start, end, replacement.encode("utf-8")))
+    for start, end, replacement in sorted(edits, reverse=True):
+        raw = raw[:start] + replacement + raw[end:]
+    return raw.decode("utf-8")
+
+
 def portable_source(source, home, name):
     """Keep the ORIGINAL manifest at MANIFEST. Redirect only operational reads.
 
@@ -628,6 +746,8 @@ def portable_source(source, home, name):
     out = raw.decode("utf-8")
     # Only runtime display calls in named methodology sections are adjusted.
     out = _final_methodology_source(out)
+    if name == APP:
+        out = _final_quality_source(out)
     if name == HELPER:
         # Restore the approved V11 presentation layer on the V13 helper.
         # No economic or environmental functions are replaced.
