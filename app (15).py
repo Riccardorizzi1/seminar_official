@@ -154,16 +154,148 @@ def _final_clean_display_text(value):
     return cleaned
 
 
+# Research/methodology presentation only: use ordinary native Markdown instead
+# of indented Python-style code blocks. No data or calculations are changed.
+from contextlib import contextmanager as _final_contextmanager
+from contextvars import ContextVar as _FinalContextVar
+from textwrap import dedent as _final_dedent
+
+_final_methodology_active = _FinalContextVar("octopus_methodology_active", default=False)
+
+_FINAL_DATA_PROVENANCE = """
+#### Data sources and analytical use
+
+- **Octopus Energy — Agile Octopus historical tariff data (2025):** Half-hourly unit rates for London (Region C; E-1R-AGILE-24-10-01-C) and daily standing charges. Used for electricity price analysis, Agile bills, demand-shifting scenarios and the Flexibility Premium. [Octopus Energy API](https://developer.oegb-kraken.energy/guides/rest/api-endpoints/)
+- **Ofgem — Energy Price Cap: Default Tariff Levels (2025):** Quarterly conventional electricity rates and standing charges for the applicable region. Used as the conventional tariff benchmark for annual and monthly bills, the Agile Adoption Benefit and savings comparisons. This is a price-cap benchmark, not an observed individual supplier contract. [Ofgem price cap](https://www.ofgem.gov.uk/energy-regulation/domestic-and-non-domestic/energy-pricing-rules/energy-price-cap/energy-price-cap-default-tariff-levels)
+- **Low Carbon London — Smart Meter Data, Refactored (2013):** Half-hourly household consumption (3,955 profiles, 881 fully observed). Used for the empirical baseline, household expenditure distribution, mean/median outcomes and the flexibility simulation. [4TU Research Data](https://doi.org/10.4121/FBBE775B-48D8-469F-A39B-B64488BFD6FD)
+- **NESO — Historic Demand Data (2025):** National electricity demand. Used to examine demand patterns and their relationship with Agile prices. [NESO demand data](https://www.neso.energy/data-portal/historic-demand-data)
+- **NESO — Historic Generation Mix (2025):** Electricity generation by source, including solar and wind. Used to examine renewable generation and its relationship with Agile prices. [NESO generation mix](https://www.neso.energy/data-portal/historic-generation-mix)
+- **NESO — Carbon Intensity API (2025):** Half-hourly electricity carbon intensity. Combined with consumption and tariff data to estimate consumption-associated emissions and compare cost, carbon and balanced flexibility strategies. [Carbon Intensity API](https://carbonintensity.org.uk/)
+- **Ofgem & Ipsos — Flexibility and Net Zero Survey (FANZ) 2025 and linked smart meter data (June 2024–May 2025):** Household characteristics, technology ownership and observed consumption patterns (920 households in the final analytical sample). Used for the distributive justice comparisons, including technology adoption, income, financial vulnerability, geographical deprivation and housing tenure. [Ofgem FANZ research](https://www.ofgem.gov.uk/research/tracking-energy-consumers-use-low-carbon-and-flexible-products-and-services-2025)
+
+#### How the evidence is combined
+
+**Electricity market:** Octopus Agile and the Ofgem benchmark are compared with NESO demand and generation data. **Environmental sustainability:** Carbon intensity and generation data are combined with tariff and household consumption data. **Household outcomes and flexibility simulation:** Low Carbon London consumption profiles are aligned to the 2025 tariff calendar and evaluated against Agile and the conventional benchmark. **Distributive justice:** The FANZ survey and its linked smart meter records are analysed separately to compare observed peak-hour consumption shares across household groups.
+
+The 2013 Low Carbon London profiles and the 2024–2025 FANZ households are independent samples and are not merged at household level. The bill and flexibility results are historical counterfactual simulations, not observed 2025 Agile customer bills. FANZ comparisons are descriptive associations, not causal estimates of flexibility, savings or ability to shift demand. The Flexibility Premium and other analytical metrics are original project calculations derived from these data sources.
+""".strip()
+
+
+def _final_methodology_marker(value):
+    if not isinstance(value, str):
+        return False
+    return bool(re.search(
+        r"(?im)^\s*(?:#{1,6}\s+|\*\*)?(?:research question|research methodology(?:, data quality and limitations)?|methodological note|methodology note|methodological assumptions and limitations|reference research scenarios|flexibility simulation|data sources and references|data sources and analytical use)\s*(?:\*\*)?\s*[:.]?\s*$",
+        value,
+    ))
+
+
+def _final_main_research_body(value):
+    if not isinstance(value, str):
+        return False
+    return bool(re.search(r"(?im)^\s*(?:#{1,6}\s+|\*\*)?research question(?:\*\*)?\s*:?\s*$", value)) and bool(
+        re.search(r"(?im)^\s*(?:#{1,6}\s+|\*\*)?(?:household consumption|electricity bills)(?:\*\*)?\s*:?\s*$", value)
+    )
+
+
+def _final_methodology_prose(value):
+    if not isinstance(value, str) or re.search(r"<(?:style|script|textarea)\b", value, re.I):
+        return value
+    # A whole fenced prose block may have been used solely for presentation.
+    # Genuine fenced code is kept as code.
+    fenced = re.fullmatch(r"\s*(`{3,}|~{3,})[^\n]*\n(.*?)\n[ \t]*\1\s*", value, re.S)
+    if fenced:
+        body = fenced.group(2)
+        if _final_methodology_marker(body) or not re.search(
+            r"(?m)^\s*(?:def |class |import |from \S+ import |for .+?:|if .+?:|[A-Za-z_]\w*\s*=(?!=))",
+            body,
+        ):
+            value = body
+        else:
+            return value
+    value = _final_dedent(value).strip("\n")
+    # Markdown interprets four spaces as a code block. These sections contain
+    # prose, so remove source-code indentation, even if the opening line had none.
+    return "\n".join(line.lstrip(" \t").rstrip() for line in value.splitlines()).strip()
+
+
+@_final_contextmanager
+def _final_methodology_scope(add_sources=False):
+    token = _final_methodology_active.set(True)
+    try:
+        yield
+        if add_sources:
+            import streamlit as st
+            st.markdown(_FINAL_DATA_PROVENANCE)
+    finally:
+        _final_methodology_active.reset(token)
+
+
+def _final_note_renderer(fn, name):
+    # Only used on the text directly following a named methodological note.
+    # Keep the original target container and let the scoped renderer choose Markdown.
+    def call(*args, **kwargs):
+        with _final_methodology_scope():
+            a, k = list(args), dict(kwargs)
+            if a and isinstance(a[0], str):
+                value = _final_methodology_prose(a[0])
+                a[0] = value
+            elif not a:
+                key = next((x for x in ("body", "text") if isinstance(k.get(x), str)), None)
+                if key is not None:
+                    value = _final_methodology_prose(k[key])
+                    k[key] = value
+            return fn(*a, **k)
+    return call
+
 def renderer(fn, name):
     original = _final_original_renderer(fn, name)
     target = getattr(fn, "__self__", None)
     if not isinstance(target, DeltaGenerator) or name not in (
-        "markdown", "caption", "write", "text", "html"
+        "markdown", "caption", "write", "text", "html", "code"
     ):
         return original
 
     def call(*args, **kwargs):
         a, k = list(args), dict(kwargs)
+        # Bypass the old text reflow only for research/methodology prose.
+        # This leaves real code, CSS/JS, charts and unrelated display calls alone.
+        value = a[0] if a else next((k[x] for x in ("body", "text") if x in k), None)
+        scoped = _final_methodology_active.get()
+        selected = scoped or _final_main_research_body(value) or (
+            _final_methodology_marker(value) and isinstance(value, str) and
+            (name in ("text", "code") or bool(re.search(r"(?m)^[ \t]{4,}\S", value)))
+        )
+        if selected and isinstance(value, str) and name != "html" and not re.search(
+            r"<(?:style|script|textarea)\b", value, re.I
+        ):
+            cleaned = _final_clean_display_text(value)
+            if cleaned is None:
+                return target
+            cleaned = _final_methodology_prose(cleaned)
+            if not scoped and _final_main_research_body(value) and "Data sources and analytical use" not in cleaned:
+                # Fallback for an expander whose label is generated dynamically.
+                cleaned += "\n\n" + _FINAL_DATA_PROVENANCE
+            if name in ("text", "code", "caption"):
+                if name == "code" and not _final_methodology_marker(cleaned) and re.search(
+                    r"(?m)^\s*(?:def |class |import |from \S+ import |for .+?:|if .+?:|[A-Za-z_]\w*\s*=(?!=))", cleaned
+                ):
+                    return original(*a, **k)
+                # A normal Streamlit Markdown element inherits the active theme.
+                # Do not convert an actual fenced programming example.
+                if re.match(r"^\s*(`{3,}|~{3,})", cleaned) and not _final_methodology_marker(cleaned):
+                    return original(*a, **k)
+                return target.markdown(cleaned)
+            if a:
+                a[0] = cleaned
+            else:
+                key = next(x for x in ("body", "text") if x in k)
+                k[key] = cleaned
+            if name == "write" and len(a) > 1:
+                a = [_final_methodology_prose(v) if isinstance(v, str) else v for v in a]
+            return fn(*a, **k)
+        if name == "code":
+            return original(*a, **k)
         if name == "write" and a:
             # st.write may contain multiple display arguments. Only the
             # specifically removed text is suppressed; other objects remain.
@@ -360,6 +492,97 @@ def relocate(value, root):
     return value
 
 
+def _final_methodology_source(source):
+    """Scope presentation edits to named research/methodology areas only."""
+    tree = ast.parse(source)
+    raw = source.encode("utf-8")
+    offsets = [0]
+    for line in raw.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    edits = []
+    render_module = Path(RENDER).stem
+
+    def span(node):
+        return (offsets[node.lineno - 1] + node.col_offset,
+                offsets[node.end_lineno - 1] + node.end_col_offset)
+
+    def literal(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    def body(call):
+        if not isinstance(call, ast.Call):
+            return None
+        if call.args:
+            return literal(call.args[0])
+        return next((literal(k.value) for k in call.keywords
+                     if k.arg in ("label", "body", "text")), None)
+
+    def method(call):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+            return call.func.attr
+        return None
+
+    def note_heading(value):
+        return isinstance(value, str) and re.fullmatch(
+            r"[ #*\t]*(?:methodological note|methodology note|research methodology|methodological notes)[ #*:\t.]*",
+            value.strip(), re.I,
+        ) is not None
+
+    def expander_label(value):
+        if not isinstance(value, str):
+            return False
+        label = " ".join(value.casefold().split())
+        return (label in {"research", "methodology", "research and methodology",
+                          "methodological note", "methodological notes",
+                          "methodology note", "data sources and references"}
+                or ("methodology" in label and any(x in label for x in
+                    ("research", "data quality", "data sources", "limitations"))))
+
+    # Insert a context manager *after* entering the existing expander, so its
+    # original layout/label/expanded state are untouched and added prose stays inside it.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.With):
+            for item in node.items:
+                call = item.context_expr
+                label = body(call)
+                if method(call) == "expander" and expander_label(label):
+                    normalized = " ".join(label.casefold().split())
+                    add_sources = ("research" in normalized or "data sources" in normalized
+                                   or "data quality" in normalized or normalized == "methodology")
+                    _, end = span(item.optional_vars or item.context_expr)
+                    insertion = (f", __import__({render_module!r})"
+                                 f"._final_methodology_scope({add_sources!r})")
+                    edits.append((end, end, insertion.encode("utf-8")))
+
+    # Individual window notes can be a heading followed by a caption. Keep the
+    # note text itself and render it as normal Markdown, not a monospace block.
+    for node in ast.walk(tree):
+        for _, statements in ast.iter_fields(node):
+            if not isinstance(statements, list):
+                continue
+            for first, second in zip(statements, statements[1:]):
+                if not (isinstance(first, ast.Expr) and isinstance(second, ast.Expr)):
+                    continue
+                if method(first.value) not in ("markdown", "write", "caption", "text", "subheader", "header"):
+                    continue
+                if not note_heading(body(first.value)):
+                    continue
+                name = method(second.value)
+                if name not in ("markdown", "write", "caption", "text", "code"):
+                    continue
+                fn = second.value.func
+                start, end = span(fn)
+                original = raw[start:end].decode("utf-8")
+                replacement = (f"__import__({render_module!r})._final_note_renderer("
+                               f"{original}, {name!r})")
+                edits.append((start, end, replacement.encode("utf-8")))
+    for start, end, replacement in sorted(set(edits), reverse=True):
+        raw = raw[:start] + replacement + raw[end:]
+    return raw.decode("utf-8")
+
+
 def portable_source(source, home, name):
     """Keep the ORIGINAL manifest at MANIFEST. Redirect only operational reads.
 
@@ -403,6 +626,8 @@ def portable_source(source, home, name):
     for start, end, replacement in sorted(edits, reverse=True):
         raw = raw[:start] + replacement + raw[end:]
     out = raw.decode("utf-8")
+    # Only runtime display calls in named methodology sections are adjusted.
+    out = _final_methodology_source(out)
     if name == HELPER:
         # Restore the approved V11 presentation layer on the V13 helper.
         # No economic or environmental functions are replaced.
@@ -524,7 +749,7 @@ def main():
     try:
         _, _, _, _, sources = discover(REPO)
         snapshot = tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns)
-                         for p in sorted(set(sources)))
+                         for p in sorted(set(sources) | {Path(__file__).resolve()}))
         cached = st.cache_resource(show_spinner=False, max_entries=1)(prepare)
         holder, entry = cached(str(REPO), snapshot)
     except Exception as exc:
